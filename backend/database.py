@@ -49,6 +49,24 @@ def init_db():
             )
         """)
 
+        # Add context-management columns to existing databases if missing.
+        conversation_columns = {
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(conversations)").fetchall()
+        }
+
+        if "context_summary" not in conversation_columns:
+            connection.execute("""
+                ALTER TABLE conversations
+                ADD COLUMN context_summary TEXT NOT NULL DEFAULT ''
+            """)
+
+        if "summary_through_message_id" not in conversation_columns:
+            connection.execute("""
+                ALTER TABLE conversations
+                ADD COLUMN summary_through_message_id INTEGER NOT NULL DEFAULT 0
+            """)
+
         # Speed up retrieval of messages for a conversation.
         connection.execute("""
             CREATE INDEX IF NOT EXISTS
@@ -129,3 +147,39 @@ def delete_conversation(conversation_id):
             (conversation_id,)
         )
         return cursor.rowcount > 0
+
+
+
+def get_context_summary(conversation_id):
+    """Return a conversation's saved summary and the last message it covers."""
+    with get_connection() as connection:
+        row = connection.execute(
+            """
+            SELECT context_summary, summary_through_message_id
+            FROM conversations
+            WHERE id = ?
+            """,
+            (conversation_id,)
+        ).fetchone()
+
+    if row is None:
+        return {"context_summary": "", "summary_through_message_id": 0}
+
+    return {
+        "context_summary": row["context_summary"] or "",
+        "summary_through_message_id": row["summary_through_message_id"] or 0,
+    }
+
+
+def save_context_summary(conversation_id, summary, through_message_id):
+    """Save a compact summary and the ID of the last message it includes."""
+    with get_connection() as connection:
+        connection.execute(
+            """
+            UPDATE conversations
+            SET context_summary = ?,
+                summary_through_message_id = ?
+            WHERE id = ?
+            """,
+            (summary, through_message_id, conversation_id)
+        )
