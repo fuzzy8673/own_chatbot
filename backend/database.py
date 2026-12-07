@@ -74,6 +74,35 @@ def init_db():
             ON messages(conversation_id)
         """)
 
+        # Store uploaded documents independently from chat conversations.
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS documents (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                original_filename TEXT NOT NULL,
+                stored_filename TEXT NOT NULL UNIQUE,
+                uploaded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                page_count INTEGER NOT NULL DEFAULT 0,
+                character_count INTEGER NOT NULL DEFAULT 0
+            )
+        """)
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS document_chunks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                document_id INTEGER NOT NULL,
+                chunk_index INTEGER NOT NULL,
+                page_number INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE,
+                UNIQUE(document_id, chunk_index)
+            )
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_document_chunks_document_id
+            ON document_chunks(document_id)
+        """)
+
     print(f"Database initialized at: {DB_PATH}")
 
 
@@ -183,3 +212,45 @@ def save_context_summary(conversation_id, summary, through_message_id):
             """,
             (summary, through_message_id, conversation_id)
         )
+
+
+
+def create_document(original_filename, stored_filename, page_count, character_count, chunks):
+    """Save document metadata and extracted text chunks; return its database ID."""
+    with get_connection() as connection:
+        cursor = connection.execute(
+            """
+            INSERT INTO documents
+                (original_filename, stored_filename, page_count, character_count)
+            VALUES (?, ?, ?, ?)
+            """,
+            (original_filename, stored_filename, page_count, character_count)
+        )
+        document_id = cursor.lastrowid
+        connection.executemany(
+            """
+            INSERT INTO document_chunks (document_id, chunk_index, page_number, content)
+            VALUES (?, ?, ?, ?)
+            """,
+            [
+                (document_id, index, page_number, content)
+                for index, (page_number, content) in enumerate(chunks)
+            ]
+        )
+        return document_id
+
+
+def get_documents():
+    """Return uploaded document metadata, newest first."""
+    with get_connection() as connection:
+        rows = connection.execute(
+            """
+            SELECT d.id, d.original_filename, d.uploaded_at, d.page_count,
+                   d.character_count, COUNT(c.id) AS chunk_count
+            FROM documents AS d
+            LEFT JOIN document_chunks AS c ON c.document_id = d.id
+            GROUP BY d.id
+            ORDER BY d.uploaded_at DESC, d.id DESC
+            """
+        ).fetchall()
+    return [dict(row) for row in rows]

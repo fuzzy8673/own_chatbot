@@ -1,11 +1,15 @@
 import os
+import uuid
+from io import BytesIO
+from pathlib import Path
 from fastapi.responses import StreamingResponse   #lets FastAPI send pieces of a response as they're generated.
 import json   #lets us encode each piece as a structured event that React can read reliably.
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from groq import Groq
+from pypdf import PdfReader
 from database import get_connection, init_db
 # from database import get_connection, init_db, create_conversation
 from database import (
@@ -18,6 +22,8 @@ from database import (
     delete_conversation,
     get_context_summary,
     save_context_summary,
+    create_document,
+    get_documents,
 )
 
 
@@ -227,6 +233,107 @@ def remove_conversation(conversation_id: int):
         "message": "Conversation deleted successfully",
         "conversation_id": conversation_id
     }
+
+
+# --------------------------------------------------
+# Document upload and listing endpoints (RAG phase 1)
+# --------------------------------------------------
+
+UPLOAD_DIR = Path(__file__).resolve().parent / "uploads"
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+MAX_PDF_BYTES = 15 * 1024 * 1024  # 15 MB per PDF
+CHUNK_SIZE = 1000
+CHUNK_OVERLAP = 150
+
+
+def chunk_page_text(text: str, page_number: int):
+    """Split page text into overlapping chunks while preserving page numbers."""
+    text = " ".join(text.split())
+    if not text:
+        return []
+
+    chunks = []
+    start = 0
+    while start < len(text):
+        end = min(start + CHUNK_SIZE, len(text))
+        chunk = text[start:end].strip()
+        if chunk:
+            chunks.append((page_number, chunk))
+        if end >= len(text):
+            break
+        start = end - CHUNK_OVERLAP
+    return chunks
+
+
+@app.post("/documents/upload")
+async def upload_documents(files: list[UploadFile] = File(...)):
+    """Upload one or more text-based PDFs and store extracted text chunks."""
+    if not files:
+        raise HTTPException(status_code=400, detail="Select at least one PDF file.")
+
+    results = []
+    for upload in files:
+        original_name = Path(upload.filename or "document.pdf").name
+        if not original_name.lower().endswith(".pdf"):
+            raise HTTPException(status_code=400, detail=f"{original_name}: only PDF files are supported.")
+
+        content = await upload.read()
+        if not content:
+            raise HTTPException(status_code=400, detail=f"{original_name}: the file is empty.")
+        if len(content) > MAX_PDF_BYTES:
+            raise HTTPException(status_code=413, detail=f"{original_name}: file exceeds the 15 MB limit.")
+        if not content.startswith(b"%PDF"):
+            raise HTTPException(status_code=400, detail=f"{original_name}: file does not appear to be a valid PDF.")
+
+        try:
+            reader = PdfReader(BytesIO(content))
+            page_texts = [(index + 1, page.extract_text() or "") for index, page in enumerate(reader.pages)]
+        except Exception as error:
+            raise HTTPException(status_code=400, detail=f"{original_name}: could not read PDF ({error}).") from error
+
+        extracted_text = "\n".join(text for _, text in page_texts).strip()
+        if not extracted_text:
+            raise HTTPException(
+                status_code=422,
+                detail=f"{original_name}: no selectable text was found. Scanned PDFs need OCR, which is not included yet."
+            )
+
+        chunks = []
+        for page_number, page_text in page_texts:
+            chunks.extend(chunk_page_text(page_text, page_number))
+        if not chunks:
+            raise HTTPException(status_code=422, detail=f"{original_name}: no text chunks could be created.")
+
+        stored_filename = f"{uuid.uuid4().hex}.pdf"
+        stored_path = UPLOAD_DIR / stored_filename
+        try:
+            stored_path.write_bytes(content)
+            document_id = create_document(
+                original_filename=original_name,
+                stored_filename=stored_filename,
+                page_count=len(reader.pages),
+                character_count=len(extracted_text),
+                chunks=chunks,
+            )
+        except Exception:
+            stored_path.unlink(missing_ok=True)
+            raise
+
+        results.append({
+            "id": document_id,
+            "filename": original_name,
+            "page_count": len(reader.pages),
+            "character_count": len(extracted_text),
+            "chunk_count": len(chunks),
+        })
+
+    return {"message": "PDF upload and text extraction completed.", "documents": results}
+
+
+@app.get("/documents")
+def list_documents():
+    """List uploaded PDFs and basic extraction statistics."""
+    return {"documents": get_documents()}
 
 
 # --------------------------------------------------
@@ -634,3 +741,4 @@ def chat(request: ChatRequest):
         }
     )
 
+# curl.exe -X POST "http://127.0.0.1:8000/documents/upload" -F "files=@C:\LPU\cse109\QPP\ca3\2505.pdf" -F "files=@C:\LPU\cse109\QPP\ca3\2506.pdf"
